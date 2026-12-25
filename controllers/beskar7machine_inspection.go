@@ -350,17 +350,18 @@ func (r *Beskar7MachineReconciler) validateInspectionReport(ctx context.Context,
 		logger.Error(err, "Failed to parse memory capacity")
 	}
 	if shortfall != nil {
-		logger.Info("Hardware validation failed (terminal)", "check", shortfall.check, "found", shortfall.found, "required", shortfall.required)
+		logger.Info("Hardware validation failed (terminal)", "check", shortfall.check, "reason", shortfall.message())
 		return r.failHardwareRequirements(ctx, logger, b7machine, physicalHost, shortfall.message())
 	}
 
 	logger.Info("Hardware validation passed")
 
-	// Terminal: the inspector cannot write the Generic config drive, and only a new inspector image fixes it.
-	if b7machine.Spec.EffectiveTargetImageLayout() == infrav1.TargetImageLayoutGeneric && !reportSupportsGenericLayout(report) {
-		msg := fmt.Sprintf("targetImageLayout Generic needs an inspector at contract v%d or later; the inspection report declared %q",
-			genericLayoutMinContractMajor, report.ContractVersion)
-		logger.Info("Inspector contract does not support the Generic layout (terminal)", "contractVersion", report.ContractVersion)
+	// Terminal: the inspector cannot deploy this machine, and only a new inspector image fixes it.
+	if requirement, needed := inspectorRequirementOf(&b7machine.Spec); needed && !requirement.metBy(report) {
+		msg := fmt.Sprintf("%s needs an inspector at contract %s or later; the inspection report declared %q",
+			requirement.feature, requirement.min, report.ContractVersion)
+		logger.Info("Inspector contract is too old for the machine (terminal)",
+			"contractVersion", report.ContractVersion, "required", requirement.min.String())
 		r.markTerminalFailure(b7machine, infrav1.InspectorContractUnsupportedReason, msg)
 		return ctrl.Result{}, nil
 	}
@@ -521,14 +522,19 @@ type hardwareShortfall struct {
 	required int32
 	what     string
 	unit     string
+	// notReported replaces found when the report has nothing to count.
+	notReported string
 }
 
 func (s *hardwareShortfall) message() string {
+	if s.notReported != "" {
+		return fmt.Sprintf("insufficient %s: %s, required %d", s.what, s.notReported, s.required)
+	}
 	return fmt.Sprintf("insufficient %s: found %d%s, required %d%s", s.what, s.found, s.unit, s.required, s.unit)
 }
 
 // checkHardwareRequirements aggregates the report's CPU cores, memory and disk
-// and compares them with reqs, checking CPU, then memory, then disk. It returns
+// and compares them with reqs, checking CPU, memory, disk, then PCI devices. It returns
 // nil when the report meets them (or reqs is nil). Memory entries whose capacity
 // cannot be parsed count as zero and are returned as errors for the caller to log.
 // MinDiskGB is the sum over all inspected disks, not any single disk.
@@ -567,15 +573,15 @@ func checkHardwareRequirements(reqs *infrav1.HardwareRequirements, report *infra
 			return &hardwareShortfall{check: "MinDiskGB", found: totalDisk, required: reqs.MinDiskGB, what: "disk space", unit: " GB"}, errs
 		}
 	}
-	return nil, errs
+	return checkPCIRequirements(reqs.PCIDevices, report), errs
 }
 
 // claimTimeHardwareMatching reports whether the machine filters claim
-// candidates by hardware. With no minimum set there is nothing to match.
+// candidates by hardware. With no requirement set there is nothing to match.
 func claimTimeHardwareMatching(b7machine *infrav1.Beskar7Machine) bool {
 	reqs := b7machine.Spec.HardwareRequirements
 	return reqs != nil && reqs.MatchAt == infrav1.HardwareMatchAtClaim &&
-		(reqs.MinCPUCores > 0 || reqs.MinMemoryGB > 0 || reqs.MinDiskGB > 0)
+		(reqs.MinCPUCores > 0 || reqs.MinMemoryGB > 0 || reqs.MinDiskGB > 0 || len(reqs.PCIDevices) > 0)
 }
 
 type claimSkipReason int
@@ -585,6 +591,7 @@ const (
 	claimSkipNetworkData
 	claimSkipNoReport
 	claimSkipHardware
+	claimSkipNoPCIDevices
 )
 
 // claimSkip says whether the claim passes over an Available host, and why.
@@ -599,10 +606,14 @@ func claimSkip(b7machine *infrav1.Beskar7Machine, host *infrav1.PhysicalHost) (c
 	if report == nil {
 		return claimSkipNoReport, "no inspection report"
 	}
-	if shortfall, _ := checkHardwareRequirements(b7machine.Spec.HardwareRequirements, report); shortfall != nil {
-		return claimSkipHardware, shortfall.message()
+	shortfall, _ := checkHardwareRequirements(b7machine.Spec.HardwareRequirements, report)
+	if shortfall == nil {
+		return claimSkipNone, ""
 	}
-	return claimSkipNone, ""
+	if shortfall.notReported != "" {
+		return claimSkipNoPCIDevices, shortfall.message()
+	}
+	return claimSkipHardware, shortfall.message()
 }
 
 // claimConstraintDescription names what a NoMatchingPhysicalHost wait is
@@ -624,6 +635,9 @@ func claimConstraintDescription(b7machine *infrav1.Beskar7Machine, placement lab
 		}
 		if reqs.MinDiskGB > 0 {
 			mins = append(mins, fmt.Sprintf("minDiskGB=%d", reqs.MinDiskGB))
+		}
+		for _, req := range reqs.PCIDevices {
+			mins = append(mins, describePCIRequirement(req))
 		}
 		parts = append(parts, "the hardware requirements (matchAt: Claim, "+strings.Join(mins, ", ")+")")
 	}

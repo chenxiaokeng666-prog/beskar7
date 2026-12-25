@@ -69,6 +69,34 @@ spec:
                     format: int32
                     minimum: 1
                     type: integer
+                  pciDevices:
+                    items:
+                      properties:
+                        classCode:
+                          maxLength: 6
+                          pattern: ^([0-9a-f]{2}|[0-9a-f]{4}|[0-9a-f]{6})$
+                          type: string
+                        deviceID:
+                          maxLength: 4
+                          pattern: ^[0-9a-f]{4}$
+                          type: string
+                        minCount:
+                          format: int32
+                          minimum: 1
+                          type: integer
+                        vendorID:
+                          maxLength: 4
+                          pattern: ^[0-9a-f]{4}$
+                          type: string
+                      required:
+                      - minCount
+                      type: object
+                      x-kubernetes-validations:
+                      - message: set at least one of vendorID, deviceID and classCode
+                        rule: has(self.vendorID) || has(self.deviceID) || has(self.classCode)
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-type: atomic
                 type: object
               hostSelector:
                 properties:
@@ -126,7 +154,7 @@ spec:
                 - Generic
                 type: string
               targetImageURL:
-                pattern: ^https?://[^\s]+$
+                pattern: ^(https?://[^\s]+|oci://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)+(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?)$
                 type: string
             required:
             - inspectionImageURL
@@ -143,6 +171,9 @@ spec:
                 == (has(oldSelf.targetImageLayout) ? oldSelf.targetImageLayout : ''Kairos'')'
             - message: set exactly one of targetImageDigest and targetImageDigestURL
               rule: has(self.targetImageDigest) != has(self.targetImageDigestURL)
+            - message: 'targetImageDigestURL cannot be used with an oci:// targetImageURL:
+                set targetImageDigest to the manifest digest'
+              rule: '!self.targetImageURL.startsWith(''oci://'') || !has(self.targetImageDigestURL)'
           status:
             properties:
               addresses:

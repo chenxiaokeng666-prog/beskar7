@@ -136,17 +136,14 @@ const (
 	// machine's bootstrap data Secret names a format other than cloud-config,
 	// which its config drive cannot place. The bootstrap config has to change.
 	BootstrapFormatUnsupportedReason string = "BootstrapFormatUnsupported"
-	// InspectorContractUnsupportedReason (terminal) indicates that a Generic
-	// machine's inspection report declared no contractVersion, or one below v5:
-	// that inspector cannot write the config drive, so the host is not deployed
-	// and /bootstrap is never served for the run. Upgrade the inspector image.
+	// InspectorContractUnsupportedReason (terminal) indicates an inspector contract too old for the machine.
 	InspectorContractUnsupportedReason string = "InspectorContractUnsupported"
 	// InvalidMachineHostnameReason (terminal) indicates that a Generic machine's
 	// owner Machine name is not a single DNS label, so it cannot be the Node's hostname.
 	InvalidMachineHostnameReason string = "InvalidMachineHostname"
 	// HardwareRequirementsNotMetReason (Severity=Error, terminal) indicates that the
 	// inspection report shows the host does not meet the Beskar7Machine's
-	// HardwareRequirements (CPU/memory/disk). The BMC's hardware cannot change at
+	// HardwareRequirements (CPU/memory/disk/PCI devices). The BMC's hardware cannot change at
 	// runtime, so this is terminal — the operator must lower the requirements,
 	// allocate to a different host, or replace the hardware.
 	HardwareRequirementsNotMetReason string = "HardwareRequirementsNotMet"
@@ -205,10 +202,11 @@ const (
 // Beskar7MachineSpec defines the desired state of Beskar7Machine.
 // Simplified for iPXE + inspection workflow.
 //
-// The rule below also runs where this spec is embedded, in
+// The rules below also run where this spec is embedded, in
 // Beskar7MachineTemplate (spec.template.spec). The poolRef rules sit on
 // Beskar7Machine.Spec instead, so a template stays editable for ClusterClass.
 // +kubebuilder:validation:XValidation:rule="has(self.targetImageDigest) != has(self.targetImageDigestURL)",message="set exactly one of targetImageDigest and targetImageDigestURL"
+// +kubebuilder:validation:XValidation:rule="!self.targetImageURL.startsWith('oci://') || !has(self.targetImageDigestURL)",message="targetImageDigestURL cannot be used with an oci:// targetImageURL: set targetImageDigest to the manifest digest"
 type Beskar7MachineSpec struct {
 	// ProviderID is the unique identifier as specified by the cloud provider.
 	// Format b7://<namespace>/<physicalhost-name>; set once the host is
@@ -236,8 +234,14 @@ type Beskar7MachineSpec struct {
 	// (digest pinning, not TLS — see contract §8.1). Plain HTTP is permitted
 	// because the digest is the sole integrity and authenticity anchor for the
 	// OS image.
+	//
+	// An oci://<registry>/<repository>[:<tag>] URL names a raw disk image stored
+	// as a chunked OCI artifact (contract v5.3 §8.3). TargetImageDigest is then the
+	// digest of the image's manifest, and is what selects it: the tag is
+	// informational and is never resolved. The registry must allow anonymous
+	// pulls. It needs an inspector at contract v5.3 or later.
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Pattern="^https?://[^\\s]+$"
+	// +kubebuilder:validation:Pattern="^(https?://[^\\s]+|oci://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?)$"
 	TargetImageURL string `json:"targetImageURL"`
 
 	// TargetImageDigest is the expected SHA-256 digest of the bytes at
@@ -247,6 +251,7 @@ type Beskar7MachineSpec struct {
 	// the sole integrity and authenticity anchor for the OS image — the image
 	// is fetched over plain HTTP and there is no signature; the operator must
 	// compute this digest over the exact, pinned artifact served at TargetImageURL.
+	// For an oci:// TargetImageURL it is the digest of the image's manifest.
 	//
 	// Exactly one of TargetImageDigest and TargetImageDigestURL must be set.
 	// +optional
@@ -406,7 +411,7 @@ type HardwareRequirements struct {
 	// terminal. Claim also requires a host to already hold an inspection report
 	// that meets them before it is claimed, and so only matches hosts inspected
 	// by an earlier claim; the claim's own fresh report is still validated and a
-	// miss there stays terminal. Claim has no effect while no minimum below is set.
+	// miss there stays terminal. Claim has no effect while no requirement below is set.
 	// +optional
 	// +kubebuilder:default=Inspection
 	MatchAt HardwareMatchPoint `json:"matchAt,omitempty"`
@@ -427,6 +432,15 @@ type HardwareRequirements struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	MinDiskGB int32 `json:"minDiskGB,omitempty"`
+
+	// PCIDevices lists the PCI devices required, such as GPUs or DPUs. Every
+	// entry must be met. Entries are counted apart, so one device can count
+	// towards several. A report that lists no PCI devices meets none of them, so
+	// this needs an inspector at contract v5.1 or later.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=16
+	PCIDevices []PCIDeviceRequirement `json:"pciDevices,omitempty"`
 }
 
 // Beskar7MachineInitializationStatus carries CAPI v1beta2 contract fields

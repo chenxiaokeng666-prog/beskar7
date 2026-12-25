@@ -234,8 +234,25 @@ func (r *Beskar7MachineReconciler) deploymentTimeout() time.Duration {
 // The transition to StateReady is driven by the provisioned callback handler setting
 // ProvisionedRequestAnnotation, which the PhysicalHostReconciler consumes and applies.
 // This function does NOT set StateReady — it only waits for it.
+//
+// A host whose inspector hands the first boot over (contract v5.2) stays Deploying after the
+// report until the PhysicalHostReconciler powers it on; that wait is not timed here.
 func (r *Beskar7MachineReconciler) handleDeployingHost(ctx context.Context, logger logr.Logger, b7machine *infrav1.Beskar7Machine, physicalHost *infrav1.PhysicalHost) (ctrl.Result, error) {
 	logger.Info("Monitoring deployment phase", "deployingTimestamp", physicalHost.Status.DeployingTimestamp)
+
+	// The deployment is over once the report is applied, and the wait for the power-on has no timeout of its own.
+	if installedOSBootStarted(physicalHost) {
+		// A held first boot shows as WaitingForBootHook, like a held inspection boot.
+		reason := infrav1.PhysicalHostNotReadyReason
+		if conditions.GetReason(physicalHost, infrav1.InstalledOSBootedCondition) == infrav1.WaitingForBootHookReason {
+			reason = infrav1.WaitingForBootHookReason
+		}
+		b7machine.Status.Phase = ptr.To(infrav1.PhaseProvisioning)
+		setFalse(b7machine, infrav1.InfrastructureReadyCondition, reason,
+			"PhysicalHost %q is waiting for its first boot: %s", physicalHost.Name,
+			conditions.GetMessage(physicalHost, infrav1.InstalledOSBootedCondition))
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
 
 	// Enforce the deployment timeout measured from the DeployingTimestamp recorded by
 	// the PhysicalHost controller when it processed the inspect-complete annotation.
@@ -259,7 +276,9 @@ func (r *Beskar7MachineReconciler) handleDeployingHost(ctx context.Context, logg
 func (r *Beskar7MachineReconciler) handleReadyHost(ctx context.Context, logger logr.Logger, b7machine *infrav1.Beskar7Machine, physicalHost *infrav1.PhysicalHost) (ctrl.Result, error) {
 	logger.V(1).Info("Host ready, marking infrastructure as ready")
 
-	// Set ProviderID
+	// Read before the providerID is set below. clusterctl move drops status
+	// but keeps the providerID, so Status.Ready alone cannot tell a moved machine from a new one.
+	newRun := !provisionedBefore(b7machine)
 	currentProviderID := providerID(physicalHost.Namespace, physicalHost.Name)
 	if b7machine.Spec.ProviderID != currentProviderID {
 		logger.Info("Setting ProviderID", "ProviderID", currentProviderID)
@@ -272,9 +291,8 @@ func (r *Beskar7MachineReconciler) handleReadyHost(ctx context.Context, logger l
 		logger.V(1).Info("Copied network addresses", "count", len(physicalHost.Status.Addresses))
 	}
 
-	// Record provisioning success only on the first transition to ready. We check
-	// Status.Ready before updating it so we don't double-record on re-reconciles
-	// that reach handleReadyHost after the machine is already provisioned.
+	// Checked before Status.Ready is updated, so a re-reconcile of a machine that
+	// is already provisioned does not repeat the steps below.
 	firstProvisioning := !b7machine.Status.Ready
 
 	// Mark as ready
@@ -303,11 +321,13 @@ func (r *Beskar7MachineReconciler) handleReadyHost(ctx context.Context, logger l
 			rfClient.Close(ctx)
 		}
 
-		internalmetrics.RecordBeskar7MachineProvisioning(
-			b7machine.Namespace,
-			internalmetrics.ProvisioningOutcomeSuccess,
-			time.Since(b7machine.CreationTimestamp.Time),
-		)
+		if newRun {
+			internalmetrics.RecordBeskar7MachineProvisioning(
+				b7machine.Namespace,
+				internalmetrics.ProvisioningOutcomeSuccess,
+				time.Since(b7machine.CreationTimestamp.Time),
+			)
+		}
 	}
 
 	// The machine is Ready either way; a failed write is retried with the
@@ -334,15 +354,21 @@ func (r *Beskar7MachineReconciler) handleReadyHost(ctx context.Context, logger l
 // Phase=Failed is the terminal marker: Reconcile returns early on it, so a
 // failed machine is never healed by a later state change and the history
 // stays visible. Callers return ctrl.Result{}, nil after this helper.
+//
+// reason is also a metric label: pass a constant, never text from a report or
+// an error.
 func (r *Beskar7MachineReconciler) markTerminalFailure(b7machine *infrav1.Beskar7Machine, reason, message string) {
-	// Only record the provisioning-failed metric on the first terminal transition
-	// to avoid double-counting on re-reconciles that call markTerminalFailure again.
+	// Only record the metrics on the first terminal transition, to avoid
+	// double-counting on re-reconciles that call markTerminalFailure again.
 	if !isTerminallyFailed(b7machine) {
-		internalmetrics.RecordBeskar7MachineProvisioning(
-			b7machine.Namespace,
-			internalmetrics.ProvisioningOutcomeFailed,
-			time.Since(b7machine.CreationTimestamp.Time),
-		)
+		if !provisionedBefore(b7machine) {
+			internalmetrics.RecordBeskar7MachineProvisioning(
+				b7machine.Namespace,
+				internalmetrics.ProvisioningOutcomeFailed,
+				time.Since(b7machine.CreationTimestamp.Time),
+			)
+		}
+		internalmetrics.RecordTerminalFailure(b7machine.Namespace, reason)
 	}
 	b7machine.Status.Ready = false
 	b7machine.Status.Phase = ptr.To(infrav1.PhaseFailed)
@@ -614,19 +640,7 @@ func (r *Beskar7MachineReconciler) limitBootstrapTokenAfterFailure(
 	return err
 }
 
-// cutBootstrapToken brings the expiry of the bearer token in the host's
-// bootstrap-token Secret forward to now + auth.TokenReadyGrace, if issuedTo
-// accepts the Secret's credentials, and reports whether it wrote the Secret.
-//
-// The token itself stays: replacing it would turn a lost-then-retried callback
-// into a 401, which the inspector treats as fatal. The expiry is only ever
-// brought forward, never extended or created, so a token that already expires
-// within the grace, has no expiry (and so never verifies), or is not the
-// caller's is left alone, and the Secret is written at most once: the next pass
-// finds the expiry already inside the grace and writes nothing. A Secret the
-// host does not own authenticates nothing (bootstrapSecretOwnedBy) and is left
-// alone too. Only the Secret is written; the PhysicalHost reconciler mirrors it
-// into status.
+// cutBootstrapToken calls cutBootstrapTokenSecret with this reconciler's client.
 func (r *Beskar7MachineReconciler) cutBootstrapToken(
 	ctx context.Context,
 	logger logr.Logger,
@@ -634,21 +648,14 @@ func (r *Beskar7MachineReconciler) cutBootstrapToken(
 	now time.Time,
 	issuedTo func(bootstrapCredentials) bool,
 ) (bool, error) {
-	secret, err := r.getBootstrapTokenSecret(ctx, physicalHost)
-	if err != nil || secret == nil || !bootstrapSecretOwnedBy(secret, physicalHost) {
-		return false, err
-	}
-	creds := readBootstrapCredentials(secret)
-	limit := now.Add(auth.TokenReadyGrace)
-	if !issuedTo(creds) || creds.token == "" ||
-		creds.tokenExpiresAt.IsZero() || !creds.tokenExpiresAt.After(limit) {
-		return false, nil
-	}
-	creds.tokenExpiresAt = limit
-	if err := r.writeBootstrapCredentials(ctx, logger, physicalHost, secret, creds); err != nil {
-		return false, fmt.Errorf("shorten bootstrap token: %w", err)
-	}
-	return true, nil
+	return cutBootstrapTokenSecret(ctx, cutTokenParams{
+		Client:   r.Client,
+		Scheme:   r.Scheme,
+		Logger:   logger,
+		Host:     physicalHost,
+		Now:      now,
+		IssuedTo: issuedTo,
+	})
 }
 
 // ensureBootstrapDataReady verifies that the bootstrap Secret named by

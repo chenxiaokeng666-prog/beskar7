@@ -207,11 +207,11 @@ The image tag defaults to the chart's `appVersion`, and the pod and container se
 |---|---|
 | `replicaCount`, `image`, `resources` at top level | They live under `controllerManager`. |
 | `leaderElection.*` | Not a chart value. The chart always passes `--leader-elect`. The `--leader-elect-lease-duration`, `--leader-elect-renew-deadline` and `--leader-elect-retry-period` flags have no chart value and `controllerManager.env` sets environment variables, not flags; the chart has no extra-args value, so patch the Deployment's `args`. |
-| `metrics.enabled` / `metrics.port` | `--metrics-bind-address=:8443` is hardcoded in the Deployment. `monitoring.enabled` only toggles a line in the post-install notes. |
+| `metrics.enabled` / `metrics.port` | `--metrics-bind-address=:8443` is hardcoded in the Deployment. `monitoring.enabled` creates the metrics Service. |
 | `webhook.port` | Hardcoded `--webhook-port=9443`. `webhook.service.port` / `webhook.service.targetPort` are the real knobs. |
 | `webhook.certManager.enabled` | Top-level `certManager.enabled`. |
 | `networkPolicy.ingress` | The rules are not templated. |
-| `podDisruptionBudget.*`, `monitoring.serviceMonitor.*` | The chart ships neither template. Apply a PDB or ServiceMonitor separately. |
+| `podDisruptionBudget.*` | The chart ships no PDB template. Apply one separately. |
 
 ### 4. Installation Commands
 
@@ -222,11 +222,11 @@ helm repo add beskar7 https://beskar7.github.io/beskar7
 helm repo update
 
 # Install with production values. The chart version is the release without the
-# leading v (0.16.0 for v0.16.0); `helm search repo beskar7 --versions` lists them.
+# leading v (0.17.0 for v0.17.0); `helm search repo beskar7 --versions` lists them.
 helm install beskar7 beskar7/beskar7 \
   --namespace capb7-system \
   --create-namespace \
-  --version 0.16.0 \
+  --version 0.17.0 \
   --values values-production.yaml
 
 # Verify installation
@@ -331,7 +331,7 @@ Beskar7 reads the annotations from the generated Secret, so whatever tool writes
 
 ### 1. Metrics Collection
 
-**Prometheus Configuration:** the chart ships no metrics Service and no ServiceMonitor, and the metrics endpoint is HTTPS-only with bearer-token authentication. See [Metrics → Prometheus Configuration](metrics.md#prometheus-configuration).
+**Prometheus Configuration:** the chart creates a metrics Service, and a ServiceMonitor with `monitoring.serviceMonitor.enabled: true`. The endpoint is HTTPS-only with bearer-token authentication, so bind your Prometheus ServiceAccount to the metrics-reader ClusterRole. See [Metrics → Prometheus Configuration](metrics.md#prometheus-configuration).
 
 **Key Metrics to Monitor** (Beskar7 metrics carry namespace `beskar7` and subsystem `controller` — full names match `beskar7_controller_<base>`; see `internal/metrics/metrics.go` and [`docs/metrics.md`](metrics.md)):
 
@@ -446,7 +446,7 @@ Your Helm values file (`values-production.yaml`) is the configuration of the con
 helm install beskar7 beskar7/beskar7 \
   --namespace capb7-system \
   --create-namespace \
-  --version 0.16.0 \
+  --version 0.17.0 \
   --values values-production.yaml
 
 # Restore the Secrets first, then the resources

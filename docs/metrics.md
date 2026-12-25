@@ -2,7 +2,7 @@
 
 > **Audience:** Operators
 
-Beskar7 exposes Prometheus metrics for its controllers. The callback server (`:8082`) and onboarding runs have no metrics of their own; use the controller log and the `PhysicalHost` conditions and events for them. This page lists what's actually registered (source of truth: `internal/metrics/metrics.go`), how to scrape them, and which ones are useful for alerting.
+Beskar7 exposes Prometheus metrics for its controllers. The callback server (`:8082`) and onboarding runs have no metrics of their own; use the controller log and the `PhysicalHost` conditions and events for them. This page lists what's actually registered (source of truth: `internal/metrics/metrics.go` and `internal/metrics/state_collector.go`), how to scrape them, and which ones are useful for alerting.
 
 ## Overview
 
@@ -19,6 +19,13 @@ The metrics provide insights into:
 
 ## Metric Categories
 
+### How the State Gauges Are Computed
+
+`physicalhost_states_total`, `physicalhost_availability`, `beskar7machine_states_total`, `beskar7cluster_states_total` and `beskar7cluster_failure_domains_total` (all with the `beskar7_controller_` prefix) are computed from the manager's cache at each scrape:
+
+- Only the leader exports them. A standby replica and a callback-only manager (`--controllers=none`) have no such series, so a sum over all pods counts each object once.
+- A namespace has series while it holds at least one object of the kind. Every state is then exported, at 0 when no object is in it. When the last object is deleted, the series end instead of staying at 0; use `absent()` to alert on that.
+
 ### Controller Performance Metrics
 
 These metrics track the overall performance and health of the Beskar7 controllers.
@@ -31,7 +38,6 @@ These metrics track the overall performance and health of the Beskar7 controller
 **Outcomes:**
 - `success` - Reconciliation completed successfully
 - `error` - Reconciliation failed with an error
-- `requeue` - Reconciliation was requeued for later processing
 - `not_found` - Resource was not found (likely deleted)
 
 #### `beskar7_controller_reconciliation_duration_seconds`
@@ -44,12 +50,10 @@ These metrics track the overall performance and health of the Beskar7 controller
 **Labels:** `controller`, `error_type`, `namespace`  
 **Description:** Total number of errors encountered by controller type.
 
-**Error Types** (all six are defined; the PhysicalHost controller emits `validation`, `connection` and `transient`):
+**Error Types** (the PhysicalHost controller emits `validation`, `connection` and `transient`, the Beskar7Machine controller `transient`, the Beskar7Cluster controller `unknown`):
 - `transient` - Temporary errors that may resolve automatically
-- `permanent` - Persistent errors requiring intervention
 - `validation` - Input validation errors
 - `connection` - Network/connectivity errors
-- `timeout` - Operation timeout errors
 - `unknown` - Unclassified errors
 
 ### PhysicalHost Metrics
@@ -88,12 +92,31 @@ These metrics track the state and health of physical hosts managed by Beskar7.
 #### `beskar7_controller_physicalhost_redfish_connections_total`
 **Type:** Counter  
 **Labels:** `outcome`, `namespace`, `error_type`  
-**Description:** Total number of Redfish connection attempts. `outcome` is `success` or `failed`. `error_type` is empty on `success` and `connection` on `failed`.
+**Description:** Total number of Redfish connection attempts by the PhysicalHost controller. `outcome` is `success` or `failed`. `error_type` is empty on `success`; on `failed` it is one of the failures listed under the next metric.
+
+A BMC usually answers the first request without credentials, so a wrong password counts as a successful connection here. Look for `outcome="auth"` in the next metric instead.
+
+#### `beskar7_controller_redfish_request_duration_seconds`
+**Type:** Histogram  
+**Labels:** `operation`, `outcome`  
+**Description:** Time taken by one operation against a BMC, from either controller (buckets from 50 ms to 1 min). One operation can be several HTTP requests, each capped at 30 seconds. There is no `namespace` or host label; `outcome` is `success` or the kind of failure. A host that never got as far as a request, for example because its credentials Secret is missing, is not counted.
+
+**Operations:** `connect`, `get_system_info`, `get_power_state`, `get_network_addresses`, `set_power_state`, `force_power_off`, `reset`, `set_boot_source_pxe`, `clear_boot_source_override`.
+
+**Failures:**
+- `auth` - The BMC refused the credentials, or the account may not do this (HTTP 401 or 403)
+- `tls` - The BMC's certificate is not accepted, or it does not speak a TLS version the manager does
+- `timeout` - The BMC did not answer in time
+- `unreachable` - The connection was refused, reset or had no route, the name did not resolve, or the BMC answered 502, 503 or 504
+- `canceled` - The manager was stopping
+- `other` - Anything else: another HTTP error, an answer without a system or, for the connections counter only, an address that is not valid
+
+To find the host behind a failure, look at the `RedfishConnectionReady` condition: `kubectl get physicalhosts -A` shows the hosts that are not ready, and `kubectl describe` shows the condition.
 
 #### `beskar7_controller_physicalhost_availability`
 **Type:** Gauge  
 **Labels:** `namespace`  
-**Description:** Availability ratio of PhysicalHosts: hosts in the `Available` state divided by all PhysicalHosts in the namespace, or 0 when the namespace has none.
+**Description:** Availability ratio of PhysicalHosts: hosts in the `Available` state divided by all PhysicalHosts in the namespace. A namespace without hosts has no series.
 
 #### `beskar7_controller_physicalhost_cleaning_total`
 **Type:** Counter  
@@ -125,9 +148,43 @@ These metrics track machine provisioning and lifecycle management.
 #### `beskar7_controller_beskar7machine_provisioning_duration_seconds`
 **Type:** Histogram  
 **Labels:** `outcome`, `namespace`  
-**Description:** Time taken to provision a Beskar7Machine from creation to ready. `outcome` is `success` (the machine's first transition to Ready) or `failed` (its first terminal failure).
+**Description:** Time taken to provision a Beskar7Machine from creation to ready. `outcome` is `success` (the machine's first transition to Ready) or `failed` (it failed terminally before it was ever Ready). A machine that was provisioned before is not counted again, for example after `clusterctl move` or when it fails later. The time counts from the machine's creation, so it includes waiting for a free host or a [pre-boot hook](physicalhost.md#holding-a-boot).
 
-**Buckets:** 30s, 60s, 2m, 5m, 10m, 20m, 30m, 1h
+**Buckets:** 30s, 60s, 2m, 5m, 10m, 20m, 30m, 1h, 1.5h, 2h, 3h, 4h
+
+#### `beskar7_controller_beskar7machine_provisioning_stage_duration_seconds`
+**Type:** Histogram  
+**Labels:** `stage`, `outcome`, `namespace`  
+**Description:** The same time split into consecutive stages. A run's stages are recorded together when it ends, so a machine that is still waiting is not in this metric yet.
+
+| `stage` | From | To | Includes |
+|---|---|---|---|
+| `pending` | The machine's creation | The start of the inspection | Waiting for bootstrap data, the image digest, a free host, network data, the BMC or a pre-boot hook |
+| `inspection` | The start of the inspection | The inspection report is accepted | The host's boot into the inspector |
+| `deployment` | The inspection report is accepted | The machine is Ready | Writing the image, and the first boot of the installed OS where Beskar7 starts it, with its pre-boot hook |
+
+A failed run records the stages it completed with `outcome="success"` and the one it failed in with `outcome="failed"`. It records nothing for stages it never reached. A machine that was provisioned before is not counted again, for example after `clusterctl move`.
+
+**Buckets:** the same as `beskar7machine_provisioning_duration_seconds`.
+
+#### `beskar7_controller_beskar7machine_terminal_failures_total`
+**Type:** Counter  
+**Labels:** `reason`, `namespace`  
+**Description:** Beskar7Machines that failed terminally, counted once each. `reason` is the reason on the machine's `InfrastructureReady` condition. A machine that was Ready and failed later is counted too.
+
+| `reason` | Meaning |
+|---|---|
+| `InvalidHostSelector` | `spec.hostSelector` can never match |
+| `InvalidMachineHostname` | The Machine's name cannot be the hostname the Generic layout needs |
+| `BootstrapDataUnavailable` | The bootstrap data Secret does not exist |
+| `BootstrapFormatUnsupported` | The Generic layout does not support the bootstrap data's format |
+| `HardwareRequirementsNotMet` | The inspected host does not meet `spec.hardwareRequirements` |
+| `InspectorContractUnsupported` | The inspector is too old for the Generic layout |
+| `InspectionFailed` | The host reported a failed inspection |
+| `InspectionTimedOut` | No inspection report came in time |
+| `DeploymentFailed` | The inspector reported that it could not deploy the image |
+| `DeploymentTimedOut` | The deployment did not finish in time |
+| `PhysicalHostError` | The host is in `Error` for another reason |
 
 ### Beskar7Cluster Metrics
 
@@ -141,7 +198,7 @@ These metrics track cluster-level operations and failure domain discovery.
 #### `beskar7_controller_beskar7cluster_failure_domains_total`
 **Type:** Gauge  
 **Labels:** `cluster`, `namespace`  
-**Description:** Number of failure domains discovered per cluster.
+**Description:** Number of failure domains in the cluster's `status.failureDomains`, 0 when it has none. The series ends when the cluster is deleted.
 
 #### `beskar7_controller_beskar7cluster_failure_domain_discovery_total`
 **Type:** Counter  
@@ -203,45 +260,68 @@ An attempt is capped at 10 seconds and ends a few milliseconds past it, so a `ti
 
 ### Prometheus Configuration
 
-Metrics are HTTPS-only and require a Kubernetes-authenticated bearer token. The simplest path is via the Prometheus Operator's `ServiceMonitor` with a SA bound to `capb7-metrics-reader`. The Helm chart does not create a ServiceMonitor: its `monitoring.*` values are not read by any template, so create the resources below yourself:
+Metrics are HTTPS-only and require a Kubernetes-authenticated bearer token. Bind your Prometheus ServiceAccount to the metrics-reader ClusterRole; no install path does that for you:
+
+```bash
+kubectl create clusterrolebinding prometheus-metrics-reader \
+  --clusterrole=capb7-metrics-reader \
+  --serviceaccount=monitoring:prometheus
+```
+
+**Helm.** The chart creates a `<fullname>-metrics` Service (`capb7-metrics` by default) on `:8443`. With the Prometheus Operator, turn on the `ServiceMonitor` too:
 
 ```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+monitoring:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: prometheus   # whatever your Prometheus' serviceMonitorSelector matches
+```
+
+The chart renders it only when the cluster serves `monitoring.coreos.com/v1`. `helm template`, and GitOps tools that use it, need `--api-versions monitoring.coreos.com/v1`.
+
+**Release manifest or kustomize.** These ship neither object, so create both:
+
+```yaml
+apiVersion: v1
+kind: Service
 metadata:
-  name: prometheus-metrics-reader
-subjects:
-- kind: ServiceAccount
-  name: prometheus
-  namespace: monitoring
-roleRef:
-  kind: ClusterRole
-  name: capb7-metrics-reader
-  apiGroup: rbac.authorization.k8s.io
+  name: capb7-metrics
+  namespace: capb7-system
+  labels:
+    app.kubernetes.io/component: metrics
+spec:
+  ports:
+  - name: https-metrics
+    port: 8443
+    targetPort: 8443
+  selector:
+    control-plane: controller-manager
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: beskar7-controller
+  name: capb7-metrics
   namespace: capb7-system
 spec:
   selector:
     matchLabels:
-      app.kubernetes.io/name: beskar7
+      app.kubernetes.io/component: metrics
   endpoints:
-    # Neither install path ships a Service for :8443 — create one targeting the
-    # manager pod's 8443 and name its port `https-metrics`, or drop the selector
-    # and scrape the pod directly. The RBAC that lets the manager authenticate
-    # your scraper (capb7-metrics-auth-role) ships with both Helm and kustomize.
-    - port: https-metrics
-      scheme: https
-      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
-      tlsConfig:
-        insecureSkipVerify: true     # the metrics server generates its own self-signed certificate
-      interval: 30s
+  - port: https-metrics
+    scheme: https
+    honorLabels: true              # keep the metrics' own namespace label
+    bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    tlsConfig:
+      insecureSkipVerify: true     # the metrics server generates its own self-signed certificate
 ```
 
-For static scrape configs (no Operator), point Prometheus at the manager Service over HTTPS on port 8443 with bearer-token auth using the Prometheus SA's token.
+Two settings matter in any scrape config:
+
+- **`honorLabels: true`** (`honor_labels` in a static config). Beskar7 metrics have a `namespace` label, the namespace of the Beskar7 object. Without this setting Prometheus renames it to `exported_namespace` and puts the manager's own namespace in `namespace`, so the queries on this page group by the wrong one.
+- **`insecureSkipVerify: true`**. The metrics server generates a new self-signed certificate at every start, so Prometheus cannot verify it, and would send its token to anything that answers at that address. Restrict who can change Services and pods in the manager's namespace.
+
+For static scrape configs (no Operator), point Prometheus at the metrics Service over HTTPS on port 8443 with bearer-token auth using the Prometheus SA's token.
 
 ### Grafana Dashboard
 
@@ -291,12 +371,35 @@ Create dashboards to visualize:
 ### Warning Alerts
 
 ```yaml
+# A machine failed terminally
+- alert: Beskar7MachineFailed
+  expr: |
+    increase(beskar7_controller_beskar7machine_terminal_failures_total[15m]) > 0
+    or (beskar7_controller_beskar7machine_terminal_failures_total
+        unless beskar7_controller_beskar7machine_terminal_failures_total offset 15m)
+  annotations:
+    summary: "A Beskar7Machine in {{ $labels.namespace }} failed: {{ $labels.reason }}"
+
 # Slow provisioning
 - alert: Beskar7SlowProvisioning
   expr: histogram_quantile(0.95, rate(beskar7_controller_beskar7machine_provisioning_duration_seconds_bucket[10m])) > 1800
   for: 10m
   annotations:
     summary: "Slow machine provisioning times"
+
+# A BMC that rejects its credentials (the retries back off to one every 30 minutes)
+- alert: Beskar7BMCCredentialsRejected
+  expr: sum(increase(beskar7_controller_redfish_request_duration_seconds_count{outcome="auth"}[1h])) > 0
+  for: 5m
+  annotations:
+    summary: "A BMC rejects the credentials of its PhysicalHost"
+
+# BMCs that answer slowly
+- alert: Beskar7SlowBMC
+  expr: histogram_quantile(0.95, sum by (le, operation) (rate(beskar7_controller_redfish_request_duration_seconds_bucket{outcome="success"}[30m]))) > 10
+  for: 15m
+  annotations:
+    summary: "BMCs are slow to answer {{ $labels.operation }}"
 
 # A checksum file (spec.targetImageDigestURL) that does not resolve
 - alert: Beskar7TargetImageDigestNotResolving
@@ -311,6 +414,9 @@ Create dashboards to visualize:
   annotations:
     summary: "Checksum fetches for targetImageDigestURL are slow"
 ```
+
+> `Beskar7MachineFailed` has a second half because `increase()` does not see the first sample of a new series, and the
+> first failure for a reason starts one.
 
 > A counter series starts at its first attempt, and `increase()` does not see that first sample. A machine that
 > keeps failing retries every 30 seconds to 5 minutes, so `Beskar7TargetImageDigestNotResolving` fires at the
@@ -327,7 +433,7 @@ Create dashboards to visualize:
 
 1. Check `beskar7_controller_errors_total` by `error_type`
 2. Look for patterns in `controller` and `namespace` labels
-3. Correlate with `beskar7_controller_physicalhost_redfish_connections_total` for connectivity issues
+3. Check `beskar7_controller_redfish_request_duration_seconds_count` by `outcome` to tell rejected credentials, certificate problems, timeouts and unreachable BMCs apart
 
 ### Slow Provisioning
 
