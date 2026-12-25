@@ -465,7 +465,7 @@ func setupNodeProviderIDClusterCache(mgr ctrl.Manager, cfg managerConfig) (clust
 	return clusterCache, nil
 }
 
-// setupControllers registers the four reconcilers. The two that talk to BMCs
+// setupControllers registers the reconcilers. The two that talk to BMCs
 // get their Redfish client factory here, from --bmc-proxy (D-035): with no
 // proxy it is internalredfish.NewClient, which connects directly, and either
 // way the environment's proxy is never used.

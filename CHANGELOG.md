@@ -172,6 +172,8 @@ working for what they already did.
   `CleaningTimedOut` on its second refused boot. A pool member released with `spec.cleaning.mode: Disabled` after
   such a run, then set back to `Metadata`, had the same problem. Every new cleaning run, on release or on request,
   now saves its new boot clock first and boots one pass later.
+- **The `PhysicalHostPool` controller honors `--max-concurrent-reconciles` (#438).** It always ran one worker, whatever
+  the flag said. It now uses the same worker count as the other controllers.
 
 ## [v0.16.1] - 2026-12-22
 
